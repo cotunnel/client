@@ -150,6 +150,20 @@ func (app *App) Run() error {
 	return nil
 }
 
+// fillPacketZeroCopy parses a framed packet header without copying the payload.
+// The returned packet borrows data until the next frame read; handlers must copy
+// any bytes retained asynchronously.
+func fillPacketZeroCopy(data []byte) packet.Packet {
+	if len(data) < 4 {
+		return packet.Packet{}
+	}
+	return packet.Packet{
+		Size:   int16(binary.BigEndian.Uint16(data[0:2])),
+		OpCode: int16(binary.BigEndian.Uint16(data[2:4])),
+		Data:   data[4:len(data):len(data)],
+	}
+}
+
 func (app *App) serveConn(conn net.Conn) {
 	reader := bufio.NewReaderSize(conn, 8192)
 	frameBuf := make([]byte, 4+8192)
@@ -184,10 +198,10 @@ func (app *App) serveConn(conn net.Conn) {
 				continue
 			}
 
-			p.Fill(decryptedPacketBytes)
+			p = fillPacketZeroCopy(decryptedPacketBytes)
 			cog.PrintPacket(cog.DEBUG, 0, p.OpCode, decryptedPacketBytes)
 		} else {
-			p.Fill(frame)
+			p = fillPacketZeroCopy(frame)
 			cog.PrintPacket(cog.DEBUG, 0, p.OpCode, frame)
 		}
 

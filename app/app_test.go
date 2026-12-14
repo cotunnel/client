@@ -310,3 +310,154 @@ func BenchmarkPingHeadOfLineLatency(b *testing.B) {
 		<-serveDone
 	}
 }
+
+func readPlainWireFrame(conn net.Conn) (packet.Packet, error) {
+	var hdr [4]byte
+	if _, err := io.ReadFull(conn, hdr[:]); err != nil {
+		return packet.Packet{}, err
+	}
+	size := int(binary.BigEndian.Uint16(hdr[0:2]))
+	buf := make([]byte, 4+size)
+	copy(buf[:4], hdr[:])
+	if size > 0 {
+		if _, err := io.ReadFull(conn, buf[4:]); err != nil {
+			return packet.Packet{}, err
+		}
+	}
+	var out packet.Packet
+	out.Fill(buf)
+	return out, nil
+}
+
+func TestFillPacketZeroCopyAndConsecutiveFrameReuse(t *testing.T) {
+	t.Run("HeaderParityAndCapIsolation", func(t *testing.T) {
+		for _, short := range [][]byte{nil, {1, 2, 3}} {
+			got := fillPacketZeroCopy(short)
+			if got.Size != 0 || got.OpCode != 0 || got.Index != 0 || len(got.Data) != 0 {
+				t.Fatalf("fillPacketZeroCopy(%v) = %+v, want zero Packet", short, got)
+			}
+		}
+
+		for _, n := range []int{0, 17, 4096} {
+			var src packet.Packet
+			src.New(opcode.S2CDeviceHandshake)
+			if n > 0 {
+				src.WriteBytes(bytes.Repeat([]byte{byte(n)}, n))
+			}
+			wire := src.GetBytes()
+
+			sentinel := []byte{0xDE, 0xAD, 0xBE, 0xEF}
+			raw := make([]byte, len(wire)+len(sentinel))
+			copy(raw, wire)
+			copy(raw[len(wire):], sentinel)
+
+			var want packet.Packet
+			want.Fill(raw[:len(wire)])
+			got := fillPacketZeroCopy(raw[:len(wire)])
+
+			if got.Size != want.Size || got.OpCode != want.OpCode || got.Index != 0 || !bytes.Equal(got.Data, want.Data) {
+				t.Fatalf("n=%d parity mismatch: got=%+v want=%+v", n, got, want)
+			}
+			if cap(got.Data) != len(got.Data) {
+				t.Fatalf("n=%d cap(Data)=%d want=%d", n, cap(got.Data), len(got.Data))
+			}
+			_ = append(got.Data, 0xFF)
+			if !bytes.Equal(raw[len(wire):], sentinel) {
+				t.Fatalf("n=%d append mutated trailing bytes: %x", n, raw[len(wire):])
+			}
+		}
+	})
+
+	t.Run("ConsecutiveFrameBufferReuse", func(t *testing.T) {
+		key := bytes.Repeat([]byte{0x3C}, 32)
+		challenges := [][]byte{
+			bytes.Repeat([]byte{0xAA}, 512),
+			bytes.Repeat([]byte{0xBB}, 32),
+			bytes.Repeat([]byte{0xCC}, 10240),
+			bytes.Repeat([]byte{0xDD}, 16),
+		}
+
+		for _, encrypted := range []bool{false, true} {
+			encrypted := encrypted
+			t.Run(fmt.Sprintf("encrypted=%v", encrypted), func(t *testing.T) {
+				clientPipe, serverPipe := net.Pipe()
+				a, err := New(&Options{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				a.Conn = clientPipe
+				a.IsEncrypted = encrypted
+				a.EncryptionKey = key
+
+				serveDone := make(chan struct{})
+				go func() {
+					defer close(serveDone)
+					a.serveConn(clientPipe)
+				}()
+
+				writeErr := make(chan error, 1)
+				go func() {
+					for _, ch := range challenges {
+						encChallenge, err := utils.EncryptAES(key, ch)
+						if err != nil {
+							writeErr <- err
+							return
+						}
+						var p packet.Packet
+						p.New(opcode.S2CDeviceHandshake)
+						p.WriteBytes(encChallenge)
+
+						var frame []byte
+						if encrypted {
+							frame = makeWireFrame(t, key, p)
+						} else {
+							frame = p.GetBytes()
+						}
+						if _, err := serverPipe.Write(frame); err != nil {
+							writeErr <- err
+							return
+						}
+					}
+					writeErr <- nil
+				}()
+
+				_ = serverPipe.SetReadDeadline(time.Now().Add(5 * time.Second))
+				for i, wantChallenge := range challenges {
+					var (
+						reply packet.Packet
+						err   error
+					)
+					if encrypted {
+						reply, err = readWireFrame(serverPipe, key)
+					} else {
+						reply, err = readPlainWireFrame(serverPipe)
+					}
+					if err != nil {
+						t.Fatalf("frame %d read reply: %v", i, err)
+					}
+					if reply.OpCode != opcode.C2SDeviceHandshake {
+						t.Fatalf("frame %d opcode=%d want=%d", i, reply.OpCode, opcode.C2SDeviceHandshake)
+					}
+					encReply, err := reply.ReadBytes()
+					if err != nil {
+						t.Fatalf("frame %d ReadBytes: %v", i, err)
+					}
+					decReply, err := utils.DecryptAES(key, encReply)
+					if err != nil {
+						t.Fatalf("frame %d DecryptAES: %v", i, err)
+					}
+					if !bytes.Equal(decReply, wantChallenge) {
+						t.Fatalf("frame %d challenge mismatch: len=%d want=%d", i, len(decReply), len(wantChallenge))
+					}
+				}
+				if err := <-writeErr; err != nil {
+					t.Fatalf("writer: %v", err)
+				}
+
+				_ = serverPipe.Close()
+				_ = clientPipe.Close()
+				<-serveDone
+			})
+		}
+	})
+}
