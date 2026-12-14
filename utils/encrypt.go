@@ -6,48 +6,56 @@ import (
 	crand "crypto/rand"
 	"errors"
 	"io"
-	"math/rand"
-	"time"
 )
 
-func init() {
-	rand.Seed(time.Now().UnixNano())
+var errShortCiphertext = errors.New("Ciphertext block size is too short!")
+
+// EncryptAESBlock appends a random 16-byte IV and AES-CFB ciphertext of s to dst.
+func EncryptAESBlock(block cipher.Block, dst, s []byte) ([]byte, error) {
+	need := aes.BlockSize + len(s)
+	off := len(dst)
+	total := off + need
+	if cap(dst) < total {
+		grown := make([]byte, total)
+		copy(grown, dst)
+		dst = grown
+	} else {
+		dst = dst[:total]
+	}
+
+	iv := dst[off : off+aes.BlockSize]
+	if _, err := io.ReadFull(crand.Reader, iv); err != nil {
+		return nil, err
+	}
+
+	cipher.NewCFBEncrypter(block, iv).XORKeyStream(dst[off+aes.BlockSize:], s)
+	return dst, nil
 }
 
-func EncryptAES(key []byte, s []byte) (encmess []byte, err error) {
-	block, err := aes.NewCipher(key)
-	if err != nil {
-		return
-	}
-
-	c := make([]byte, aes.BlockSize+len(s))
-	iv := c[:aes.BlockSize]
-	if _, err = io.ReadFull(crand.Reader, iv); err != nil {
-		return
-	}
-
-	stream := cipher.NewCFBEncrypter(block, iv)
-	stream.XORKeyStream(c[aes.BlockSize:], s)
-
-	return c, nil
-}
-
-func DecryptAES(key []byte, s []byte) (decodedmess []byte, err error) {
-	block, err := aes.NewCipher(key)
-	if err != nil {
-		return
-	}
-
+// DecryptAESBlock decrypts [16-byte IV][ciphertext] in-place using a precomputed cipher.Block.
+func DecryptAESBlock(block cipher.Block, s []byte) ([]byte, error) {
 	if len(s) < aes.BlockSize {
-		err = errors.New("Ciphertext block size is too short!")
-		return
+		return nil, errShortCiphertext
 	}
 
 	iv := s[:aes.BlockSize]
-	s = s[aes.BlockSize:]
+	payload := s[aes.BlockSize:]
+	cipher.NewCFBDecrypter(block, iv).XORKeyStream(payload, payload)
+	return payload, nil
+}
 
-	stream := cipher.NewCFBDecrypter(block, iv)
-	stream.XORKeyStream(s, s)
+func EncryptAES(key []byte, s []byte) ([]byte, error) {
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		return nil, err
+	}
+	return EncryptAESBlock(block, nil, s)
+}
 
-	return s, nil
+func DecryptAES(key []byte, s []byte) ([]byte, error) {
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		return nil, err
+	}
+	return DecryptAESBlock(block, s)
 }

@@ -2,9 +2,11 @@ package app
 
 import (
 	"crypto/tls"
-	"fmt"
+	"io"
 	"net"
+	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -27,8 +29,104 @@ type Tunnel struct {
 	BufferSize int
 }
 
+const defaultTunnelBufferSize = 32 * 1024
+
+var (
+	tunnelBufPool = sync.Pool{
+		New: func() interface{} {
+			b := make([]byte, defaultTunnelBufferSize)
+			return &b
+		},
+	}
+
+	sharedTunnelTLSConfig = &tls.Config{
+		InsecureSkipVerify: true,
+		ClientSessionCache: tls.NewLRUClientSessionCache(256),
+	}
+	sharedDeviceTLSConfig = &tls.Config{
+		InsecureSkipVerify: true,
+		ClientSessionCache: tls.NewLRUClientSessionCache(64),
+	}
+)
+
+func normalizeBufferSize(size int) int {
+	if size <= 0 {
+		return defaultTunnelBufferSize
+	}
+	return size
+}
+
+func getBuffer(size int) (*[]byte, []byte) {
+	size = normalizeBufferSize(size)
+	if size > defaultTunnelBufferSize {
+		return nil, make([]byte, size)
+	}
+	bp := tunnelBufPool.Get().(*[]byte)
+	return bp, (*bp)[:size]
+}
+
+func putBuffer(bp *[]byte) {
+	if bp != nil {
+		tunnelBufPool.Put(bp)
+	}
+}
+
+func copyWithBuffer(dst io.Writer, src io.Reader, buf []byte) error {
+	for {
+		nr, rerr := src.Read(buf)
+		if nr > 0 {
+			written := 0
+			for written < nr {
+				nw, werr := dst.Write(buf[written:nr])
+				if nw > 0 {
+					written += nw
+				}
+				if werr != nil {
+					return werr
+				}
+				if nw == 0 {
+					return io.ErrShortWrite
+				}
+			}
+		}
+		if rerr != nil {
+			return rerr
+		}
+	}
+}
+
+type closeWriter interface {
+	CloseWrite() error
+}
+
+func propagateHalfClose(dst net.Conn, closeBoth func()) {
+	if cw, ok := dst.(closeWriter); ok {
+		if err := cw.CloseWrite(); err == nil {
+			return
+		}
+	}
+	closeBoth()
+}
+
+func watchExitChannels(done <-chan struct{}, c1, c2 <-chan bool, closeBoth func()) {
+	if c1 == nil && c2 == nil {
+		return
+	}
+	go func() {
+		select {
+		case <-done:
+			return
+		case <-c1:
+			closeBoth()
+		case <-c2:
+			closeBoth()
+		}
+	}()
+}
+
 func handleTcpTunnel(tunnel *Tunnel) {
-	deviceAddr := fmt.Sprintf("%s:%d", tunnel.DeviceHost, tunnel.DevicePort)
+	deviceAddr := net.JoinHostPort(tunnel.DeviceHost, strconv.Itoa(tunnel.DevicePort))
+	tunnelAddr := net.JoinHostPort(tunnel.TunnelIp, strconv.Itoa(tunnel.TunnelPort))
 
 	var err error
 	var deviceConn net.Conn
@@ -36,35 +134,44 @@ func handleTcpTunnel(tunnel *Tunnel) {
 	deviceConnDialer := net.Dialer{Timeout: time.Duration(tunnel.DeviceDialerTimeout) * time.Millisecond}
 
 	if tunnel.DeviceTlsEnabled == 0 {
-
 		deviceConn, err = deviceConnDialer.Dial("tcp", deviceAddr)
 		if err != nil {
 			return
 		}
 	} else {
-
-		deviceConn, err = tls.DialWithDialer(&deviceConnDialer, "tcp", deviceAddr, &tls.Config{
-			InsecureSkipVerify: true,
-		})
+		deviceConn, err = tls.DialWithDialer(&deviceConnDialer, "tcp", deviceAddr, sharedDeviceTLSConfig)
 		if err != nil {
 			return
 		}
 	}
 
-	tunnelConn, err := tls.Dial("tcp", fmt.Sprintf("%s:%d", tunnel.TunnelIp, tunnel.TunnelPort), &tls.Config{
-		InsecureSkipVerify: true,
-	})
-
+	tunnelConnDialer := net.Dialer{Timeout: time.Duration(tunnel.TunnelDialerTimeout) * time.Millisecond}
+	tunnelConn, err := tls.DialWithDialer(&tunnelConnDialer, "tcp", tunnelAddr, sharedTunnelTLSConfig)
 	if err != nil {
-		deviceConn.Close()
+		_ = deviceConn.Close()
 		return
 	}
 
-	_, err = tunnelConn.Write([]byte(tunnel.ConnectionUid))
-	if err != nil {
-		tunnelConn.Close()
-		deviceConn.Close()
+	bufSize := normalizeBufferSize(tunnel.BufferSize)
+	if _, err = tunnelConn.Write([]byte(tunnel.ConnectionUid)); err != nil {
+		_ = tunnelConn.Close()
+		_ = deviceConn.Close()
 		return
+	}
+
+	var closeOnce sync.Once
+	closeBoth := func() {
+		closeOnce.Do(func() {
+			_ = deviceConn.Close()
+			_ = tunnelConn.Close()
+		})
+	}
+	defer closeBoth()
+
+	if tunnel.ExitDeviceReceiverLoop != nil || tunnel.ExitTunnelReceiverLoop != nil {
+		done := make(chan struct{})
+		defer close(done)
+		watchExitChannels(done, tunnel.ExitDeviceReceiverLoop, tunnel.ExitTunnelReceiverLoop, closeBoth)
 	}
 
 	var wg sync.WaitGroup
@@ -72,43 +179,25 @@ func handleTcpTunnel(tunnel *Tunnel) {
 
 	go func() {
 		defer wg.Done()
-
-		for {
-			select {
-			case <-tunnel.ExitDeviceReceiverLoop:
-				return
-			default:
-				var buf = make([]byte, tunnel.BufferSize)
-				n, err := deviceConn.Read(buf)
-				if err != nil {
-					deviceConn.Close()
-					tunnelConn.Close()
-					return
-				}
-
-				tunnelConn.Write(buf[:n])
-			}
+		bp, buf := getBuffer(bufSize)
+		defer putBuffer(bp)
+		err := copyWithBuffer(tunnelConn, deviceConn, buf)
+		if err == nil || err == io.EOF {
+			propagateHalfClose(tunnelConn, closeBoth)
+		} else {
+			closeBoth()
 		}
 	}()
 
 	go func() {
 		defer wg.Done()
-
-		for {
-			select {
-			case <-tunnel.ExitTunnelReceiverLoop:
-				return
-			default:
-				var buf = make([]byte, tunnel.BufferSize)
-				n, err := tunnelConn.Read(buf)
-				if err != nil {
-					deviceConn.Close()
-					tunnelConn.Close()
-					return
-				}
-
-				deviceConn.Write(buf[:n])
-			}
+		bp, buf := getBuffer(bufSize)
+		defer putBuffer(bp)
+		err := copyWithBuffer(deviceConn, tunnelConn, buf)
+		if err == nil || err == io.EOF {
+			propagateHalfClose(deviceConn, closeBoth)
+		} else {
+			closeBoth()
 		}
 	}()
 
@@ -116,15 +205,10 @@ func handleTcpTunnel(tunnel *Tunnel) {
 }
 
 func handleUdpTunnel(tunnel *Tunnel) {
+	deviceAddr := net.JoinHostPort(tunnel.DeviceHost, strconv.Itoa(tunnel.DevicePort))
+	tunnelAddr := net.JoinHostPort(tunnel.TunnelIp, strconv.Itoa(tunnel.TunnelPort))
 
-	deviceAddr := fmt.Sprintf("%s:%d", tunnel.DeviceHost, tunnel.DevicePort)
-
-	localUdpAddr, err := net.ResolveUDPAddr("udp", "127.0.0.1:0")
-	if err != nil {
-		return
-	}
-
-	tunnelUdpAddr, err := net.ResolveUDPAddr("udp", fmt.Sprintf("%s:%d", tunnel.TunnelIp, tunnel.TunnelPort))
+	tunnelUdpAddr, err := net.ResolveUDPAddr("udp", tunnelAddr)
 	if err != nil {
 		return
 	}
@@ -134,33 +218,63 @@ func handleUdpTunnel(tunnel *Tunnel) {
 		return
 	}
 
-	deviceConn, err := net.DialUDP("udp", localUdpAddr, deviceRemoteUdpAddr)
+	deviceConn, err := net.DialUDP("udp", nil, deviceRemoteUdpAddr)
 	if err != nil {
 		return
 	}
 
-	tunnelConn, err := net.DialUDP("udp", localUdpAddr, tunnelUdpAddr)
+	tunnelConn, err := net.DialUDP("udp", nil, tunnelUdpAddr)
 	if err != nil {
+		_ = deviceConn.Close()
 		return
 	}
 
-	_, err = tunnelConn.Write([]byte(tunnel.ConnectionUid))
-	if err != nil {
-		tunnelConn.Close()
-		deviceConn.Close()
+	bufSize := normalizeBufferSize(tunnel.BufferSize)
+	if _, err = tunnelConn.Write([]byte(tunnel.ConnectionUid)); err != nil {
+		_ = tunnelConn.Close()
+		_ = deviceConn.Close()
 		return
 	}
 
-	// start timer
-	udpSessionTimer := time.NewTimer(time.Duration(tunnel.TunnelSessionTimeout) * time.Millisecond)
+	var closeOnce sync.Once
+	closeBoth := func() {
+		closeOnce.Do(func() {
+			_ = deviceConn.Close()
+			_ = tunnelConn.Close()
+		})
+	}
+
+	done := make(chan struct{})
+	defer close(done)
+	watchExitChannels(done, tunnel.ExitDeviceReceiverLoop, tunnel.ExitTunnelReceiverLoop, closeBoth)
+
+	timeout := time.Duration(tunnel.TunnelSessionTimeout) * time.Millisecond
+	if timeout <= 0 {
+		timeout = 30 * time.Second
+	}
+
+	start := time.Now()
+	var lastActivity int64
 
 	go func() {
-		<-udpSessionTimer.C
-		deviceConn.Close()
-		tunnelConn.Close()
-
-		tunnel.ExitDeviceReceiverLoop <- true
-		tunnel.ExitTunnelReceiverLoop <- true
+		timer := time.NewTimer(timeout)
+		defer timer.Stop()
+		for {
+			select {
+			case <-done:
+				return
+			case <-timer.C:
+				elapsed := time.Since(start) - time.Duration(atomic.LoadInt64(&lastActivity))
+				if elapsed < 0 {
+					elapsed = 0
+				}
+				if elapsed >= timeout {
+					closeBoth()
+					return
+				}
+				timer.Reset(timeout - elapsed)
+			}
+		}
 	}()
 
 	var wg sync.WaitGroup
@@ -168,59 +282,35 @@ func handleUdpTunnel(tunnel *Tunnel) {
 
 	go func() {
 		defer wg.Done()
-
+		defer closeBoth()
+		bp, data := getBuffer(bufSize)
+		defer putBuffer(bp)
 		for {
-			select {
-			case <-tunnel.ExitDeviceReceiverLoop:
+			readLen, err := deviceConn.Read(data)
+			if err != nil {
 				return
-			default:
-				data := make([]byte, tunnel.BufferSize)
-				readLen, _, err := deviceConn.ReadFromUDP(data)
-				if err != nil {
-					deviceConn.Close()
-					tunnelConn.Close()
-					return
-				}
-
-				data = data[:readLen]
-				_, err = tunnelConn.Write(data)
-				if err != nil {
-					deviceConn.Close()
-					tunnelConn.Close()
-					return
-				}
-
-				udpSessionTimer.Reset(time.Duration(tunnel.TunnelSessionTimeout) * time.Millisecond)
 			}
+			if _, err = tunnelConn.Write(data[:readLen]); err != nil {
+				return
+			}
+			atomic.StoreInt64(&lastActivity, int64(time.Since(start)))
 		}
 	}()
 
 	go func() {
 		defer wg.Done()
-
+		defer closeBoth()
+		bp, data := getBuffer(bufSize)
+		defer putBuffer(bp)
 		for {
-			select {
-			case <-tunnel.ExitTunnelReceiverLoop:
+			readLen, err := tunnelConn.Read(data)
+			if err != nil {
 				return
-			default:
-				data := make([]byte, tunnel.BufferSize)
-				readLen, _, err := tunnelConn.ReadFromUDP(data)
-				if err != nil {
-					deviceConn.Close()
-					tunnelConn.Close()
-					return
-				}
-
-				data = data[:readLen]
-				_, err = deviceConn.Write(data)
-				if err != nil {
-					deviceConn.Close()
-					tunnelConn.Close()
-					return
-				}
-
-				udpSessionTimer.Reset(time.Duration(tunnel.TunnelSessionTimeout) * time.Millisecond)
 			}
+			if _, err = deviceConn.Write(data[:readLen]); err != nil {
+				return
+			}
+			atomic.StoreInt64(&lastActivity, int64(time.Since(start)))
 		}
 	}()
 
@@ -228,7 +318,6 @@ func handleUdpTunnel(tunnel *Tunnel) {
 }
 
 func (tunnel *Tunnel) Start() {
-
 	if tunnel.Type == 1 || tunnel.Type == 2 {
 		handleTcpTunnel(tunnel)
 	} else if tunnel.Type == 3 {
