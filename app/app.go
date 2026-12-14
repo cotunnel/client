@@ -1,21 +1,27 @@
 package app
 
 import (
+	"bufio"
 	"client/cog"
 	"client/opcode"
 	"client/terminal"
 	"client/utils"
+	"crypto/aes"
+	"crypto/cipher"
+	"encoding/binary"
 	"fmt"
 	"github.com/cotunnel/packet"
 	"github.com/inconshreveable/go-update"
 	"github.com/monnand/dhkx"
 	"github.com/orcaman/concurrent-map"
 	"github.com/shirou/gopsutil/host"
+	"io"
 	"net"
 	"net/http"
 	"os"
 	"runtime"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 )
@@ -41,6 +47,42 @@ type App struct {
 	WriteMutex sync.Mutex
 
 	SafeReconnect bool
+
+	cipherMu     sync.RWMutex
+	cipherBlock  cipher.Block
+	plainBuf     []byte
+	writeBuf     []byte
+	pingInFlight int32
+}
+
+func (app *App) setEncryptionKey(key []byte) {
+	var block cipher.Block
+	if len(key) > 0 {
+		block, _ = aes.NewCipher(key)
+	}
+	app.cipherMu.Lock()
+	app.EncryptionKey = key
+	app.cipherBlock = block
+	app.cipherMu.Unlock()
+}
+
+func (app *App) getCipherBlock() (cipher.Block, error) {
+	app.cipherMu.RLock()
+	block := app.cipherBlock
+	app.cipherMu.RUnlock()
+	if block != nil {
+		return block, nil
+	}
+	app.cipherMu.Lock()
+	defer app.cipherMu.Unlock()
+	if app.cipherBlock == nil {
+		block, err := aes.NewCipher(app.EncryptionKey)
+		if err != nil {
+			return nil, err
+		}
+		app.cipherBlock = block
+	}
+	return app.cipherBlock, nil
 }
 
 type Options struct {
@@ -79,105 +121,127 @@ func (app *App) Run() error {
 				cog.Print(cog.INFO, "Connected to the server.")
 			}
 
+			app.WriteMutex.Lock()
 			app.Conn = conn
 			app.SafeReconnect = false
+			app.WriteMutex.Unlock()
 
-			var cache = make([]byte, 0)
+			app.serveConn(conn)
+			_ = conn.Close()
 
-			for {
-				buffer := make([]byte, 8192)
-				n, err := conn.Read(buffer)
-				if err != nil {
-					break
-				}
-
-				if n == 0 {
-					break
-				}
-
-				data := buffer[0:n]
-
-				cache = append(cache, data...)
-				if len(cache) < 4 {
-					continue
-				}
-
-				for {
-					packetSize := (int16)((int16(cache[0]&0xFF) << 8) | int16(cache[1]&0xFF))
-					if int(packetSize+4) > len(cache) {
-						break
-					}
-
-					p := packet.Packet{}
-
-					if app.IsEncrypted {
-						decryptedPacketBytes, err := utils.DecryptAES(app.EncryptionKey, cache[4:packetSize+4])
-						if err != nil {
-							// clear cache
-							cache = make([]byte, 0)
-							break
-						}
-
-						p.Fill(decryptedPacketBytes)
-						cog.PrintPacket(cog.DEBUG, 0, p.OpCode, decryptedPacketBytes)
-					} else {
-						p.Fill(cache[0 : packetSize+4])
-						cog.PrintPacket(cog.DEBUG, 0, p.OpCode, cache[0:packetSize+4])
-					}
-
-					switch p.OpCode {
-					case opcode.S2CDeviceGateway:
-						app.S2CDeviceGatewayHandler(p)
-					case opcode.S2CDeviceSessionKey:
-						app.S2CDeviceSessionKeyHandler(p)
-					case opcode.S2CDeviceHandshake:
-						app.S2CDeviceHandshakeHandler(p)
-					case opcode.S2CDeviceHandshakeOK:
-						app.S2CDeviceHandshakeOKHandler()
-					case opcode.S2CDeviceRegister:
-						app.S2CDeviceRegisterHandler(p)
-					case opcode.S2CDeviceLogin:
-						app.S2CDeviceLoginHandler(p)
-					case opcode.S2CDevicePing:
-						app.S2CDevicePingHandler()
-					case opcode.S2CDeviceCreateTerminal:
-						app.S2CDeviceCreateTerminalHandler(p)
-					case opcode.S2CDeviceDeleteTerminal:
-						app.S2CDeviceDeleteTerminalHandler(p)
-					case opcode.S2CDeviceAttachTerminal:
-						app.S2CDeviceAttachTerminalHandler(p)
-					case opcode.S2CDeviceWriteTerminal:
-						app.S2CDeviceWriteTerminalHandler(p)
-					case opcode.S2CDeviceResizeTerminal:
-						app.S2CDeviceResizeTerminalHandler(p)
-					case opcode.S2CDeviceDetachTerminal:
-						app.S2CDeviceDetachTerminalHandler(p)
-					case opcode.S2CDeviceTunnel:
-						app.S2CDeviceTunnelHandler(p)
-					default:
-					}
-
-					cache = cache[packetSize+4:]
-					if len(cache) == 0 {
-						break
-					}
-				}
-			}
-
-			if !app.SafeReconnect {
-				cog.Print(cog.INFO, "The server was disconnected. The client will try to reconnect after 10 seconds.")
-				time.Sleep(10 * time.Second)
-			}
-
-			// reset variables
+			// Reset connection and encryption state immediately on disconnect so stale
+			// background writes (e.g. an in-flight ping) cannot target the dead socket.
+			app.WriteMutex.Lock()
+			safeReconnect := app.SafeReconnect
+			app.Conn = nil
 			app.IsEncrypted = false
 			app.DHGroup = nil
 			app.DHPrivateKey = nil
-			app.EncryptionKey = make([]byte, 0)
+			app.setEncryptionKey(nil)
+			app.WriteMutex.Unlock()
+
+			if !safeReconnect {
+				cog.Print(cog.INFO, "The server was disconnected. The client will try to reconnect after 10 seconds.")
+				time.Sleep(10 * time.Second)
+			}
 		}
 	}()
 
 	return nil
+}
+
+// fillPacketZeroCopy parses a framed packet header without copying the payload.
+// The returned packet borrows data until the next frame read; handlers must copy
+// any bytes retained asynchronously.
+func fillPacketZeroCopy(data []byte) packet.Packet {
+	if len(data) < 4 {
+		return packet.Packet{}
+	}
+	return packet.Packet{
+		Size:   int16(binary.BigEndian.Uint16(data[0:2])),
+		OpCode: int16(binary.BigEndian.Uint16(data[2:4])),
+		Data:   data[4:len(data):len(data)],
+	}
+}
+
+func (app *App) serveConn(conn net.Conn) {
+	reader := bufio.NewReaderSize(conn, 8192)
+	frameBuf := make([]byte, 4+8192)
+
+	for {
+		if _, err := io.ReadFull(reader, frameBuf[:4]); err != nil {
+			break
+		}
+
+		packetSize := int(binary.BigEndian.Uint16(frameBuf[0:2]))
+		total := 4 + packetSize
+		if total > cap(frameBuf) {
+			grown := make([]byte, total)
+			copy(grown[:4], frameBuf[:4])
+			frameBuf = grown
+		}
+		frame := frameBuf[:total]
+		if packetSize > 0 {
+			if _, err := io.ReadFull(reader, frame[4:]); err != nil {
+				break
+			}
+		}
+
+		var p packet.Packet
+		if app.IsEncrypted {
+			block, err := app.getCipherBlock()
+			if err != nil {
+				continue
+			}
+			decryptedPacketBytes, err := utils.DecryptAESBlock(block, frame[4:])
+			if err != nil || len(decryptedPacketBytes) < 4 {
+				continue
+			}
+
+			p = fillPacketZeroCopy(decryptedPacketBytes)
+			cog.PrintPacket(cog.DEBUG, 0, p.OpCode, decryptedPacketBytes)
+		} else {
+			p = fillPacketZeroCopy(frame)
+			cog.PrintPacket(cog.DEBUG, 0, p.OpCode, frame)
+		}
+
+		switch p.OpCode {
+		case opcode.S2CDeviceGateway:
+			app.S2CDeviceGatewayHandler(p)
+		case opcode.S2CDeviceSessionKey:
+			app.S2CDeviceSessionKeyHandler(p)
+		case opcode.S2CDeviceHandshake:
+			app.S2CDeviceHandshakeHandler(p)
+		case opcode.S2CDeviceHandshakeOK:
+			app.S2CDeviceHandshakeOKHandler()
+		case opcode.S2CDeviceRegister:
+			app.S2CDeviceRegisterHandler(p)
+		case opcode.S2CDeviceLogin:
+			app.S2CDeviceLoginHandler(p)
+		case opcode.S2CDevicePing:
+			if atomic.CompareAndSwapInt32(&app.pingInFlight, 0, 1) {
+				go func() {
+					defer atomic.StoreInt32(&app.pingInFlight, 0)
+					app.S2CDevicePingHandler()
+				}()
+			}
+		case opcode.S2CDeviceCreateTerminal:
+			app.S2CDeviceCreateTerminalHandler(p)
+		case opcode.S2CDeviceDeleteTerminal:
+			app.S2CDeviceDeleteTerminalHandler(p)
+		case opcode.S2CDeviceAttachTerminal:
+			app.S2CDeviceAttachTerminalHandler(p)
+		case opcode.S2CDeviceWriteTerminal:
+			app.S2CDeviceWriteTerminalHandler(p)
+		case opcode.S2CDeviceResizeTerminal:
+			app.S2CDeviceResizeTerminalHandler(p)
+		case opcode.S2CDeviceDetachTerminal:
+			app.S2CDeviceDetachTerminalHandler(p)
+		case opcode.S2CDeviceTunnel:
+			app.S2CDeviceTunnelHandler(p)
+		default:
+		}
+	}
 }
 
 func (app *App) S2CDeviceTunnelHandler(p packet.Packet) {
@@ -246,23 +310,21 @@ func (app *App) S2CDeviceTunnelHandler(p packet.Packet) {
 		}
 
 		tunnel := Tunnel{
-			Type:                   int(tunnelType),
-			ConnectionUid:          connectionUid,
-			TunnelIp:               tunnelIp,
-			TunnelPort:             tunnelPort,
-			DeviceHost:             deviceHost,
-			DevicePort:             devicePort,
-			DeviceTlsEnabled:       deviceTlsEnabled,
-			BufferSize:             bufferSize,
-			ExitDeviceReceiverLoop: make(chan bool),
-			ExitTunnelReceiverLoop: make(chan bool),
-			DeviceDialerTimeout:    dealerTimeout,
-			TunnelDialerTimeout:    dealerTimeout,
+			Type:                int(tunnelType),
+			ConnectionUid:       connectionUid,
+			TunnelIp:            tunnelIp,
+			TunnelPort:          tunnelPort,
+			DeviceHost:          deviceHost,
+			DevicePort:          devicePort,
+			DeviceTlsEnabled:    deviceTlsEnabled,
+			BufferSize:          bufferSize,
+			DeviceDialerTimeout: dealerTimeout,
+			TunnelDialerTimeout: dealerTimeout,
 		}
 
 		go tunnel.Start()
 
-		fmt.Println(fmt.Sprintf("[%s]	%s	%s	%s", time.Now().Format("2006-01-02 15:04:05"), "TUNNEL", method, path))
+		fmt.Printf("[%s]	%s	%s	%s\n", time.Now().Format("2006-01-02 15:04:05"), "TUNNEL", method, path)
 	} else if tunnelType == 2 {
 		// tcp tunnel we need read extra data
 
@@ -277,23 +339,21 @@ func (app *App) S2CDeviceTunnelHandler(p packet.Packet) {
 		}
 
 		tunnel := Tunnel{
-			Type:                   int(tunnelType),
-			ConnectionUid:          connectionUid,
-			TunnelIp:               tunnelIp,
-			TunnelPort:             tunnelPort,
-			DeviceHost:             deviceHost,
-			DevicePort:             devicePort,
-			DeviceTlsEnabled:       deviceTlsEnabled,
-			BufferSize:             bufferSize,
-			ExitDeviceReceiverLoop: make(chan bool),
-			ExitTunnelReceiverLoop: make(chan bool),
-			DeviceDialerTimeout:    dealerTimeout,
-			TunnelDialerTimeout:    dealerTimeout,
+			Type:                int(tunnelType),
+			ConnectionUid:       connectionUid,
+			TunnelIp:            tunnelIp,
+			TunnelPort:          tunnelPort,
+			DeviceHost:          deviceHost,
+			DevicePort:          devicePort,
+			DeviceTlsEnabled:    deviceTlsEnabled,
+			BufferSize:          bufferSize,
+			DeviceDialerTimeout: dealerTimeout,
+			TunnelDialerTimeout: dealerTimeout,
 		}
 
 		go tunnel.Start()
 
-		fmt.Println(fmt.Sprintf("[%s]	%s	%s", time.Now().Format("2006-01-02 15:04:05"), "TUNNEL", "TCP"))
+		fmt.Printf("[%s]	%s	%s\n", time.Now().Format("2006-01-02 15:04:05"), "TUNNEL", "TCP")
 
 	} else if tunnelType == 3 {
 		// udp tunnel we need read extra data
@@ -304,22 +364,20 @@ func (app *App) S2CDeviceTunnelHandler(p packet.Packet) {
 		}
 
 		tunnel := Tunnel{
-			Type:                   int(tunnelType),
-			ConnectionUid:          connectionUid,
-			TunnelIp:               tunnelIp,
-			TunnelPort:             tunnelPort,
-			DeviceHost:             deviceHost,
-			DevicePort:             devicePort,
-			DeviceTlsEnabled:       0,
-			BufferSize:             bufferSize,
-			ExitDeviceReceiverLoop: make(chan bool),
-			ExitTunnelReceiverLoop: make(chan bool),
-			TunnelSessionTimeout:   sessionTimeout,
+			Type:                 int(tunnelType),
+			ConnectionUid:        connectionUid,
+			TunnelIp:             tunnelIp,
+			TunnelPort:           tunnelPort,
+			DeviceHost:           deviceHost,
+			DevicePort:           devicePort,
+			DeviceTlsEnabled:     0,
+			BufferSize:           bufferSize,
+			TunnelSessionTimeout: sessionTimeout,
 		}
 
 		go tunnel.Start()
 
-		fmt.Println(fmt.Sprintf("[%s]	%s	%s", time.Now().Format("2006-01-02 15:04:05"), "TUNNEL", "UDP"))
+		fmt.Printf("[%s]	%s	%s\n", time.Now().Format("2006-01-02 15:04:05"), "TUNNEL", "UDP")
 
 	} else {
 		// we don't support another tunnel types yet
@@ -436,11 +494,13 @@ func (app *App) S2CDeviceAttachTerminalHandler(p packet.Packet) {
 			}
 
 			for n < cap(buff)-1 {
-				r, _ := utf8.DecodeLastRune(buff[:n])
-				if r != utf8.RuneError {
+				rn, _ := utf8.DecodeLastRune(buff[:n])
+				if rn != utf8.RuneError {
 					break
 				}
-				listener.Pty.Master.Read(buff[n : n+1])
+				if _, err := listener.Pty.Master.Read(buff[n : n+1]); err != nil {
+					break
+				}
 				n++
 			}
 
@@ -671,7 +731,9 @@ func (app *App) S2CDeviceRegisterHandler(p packet.Packet) {
 
 func (app *App) S2CDeviceHandshakeOKHandler() {
 
+	app.WriteMutex.Lock()
 	app.IsEncrypted = true
+	app.WriteMutex.Unlock()
 
 	if len(app.Options.Key) > 0 {
 		// Register
@@ -714,12 +776,17 @@ func (app *App) S2CDeviceHandshakeHandler(p packet.Packet) {
 		return
 	}
 
-	handshakeBytes, err := utils.DecryptAES(app.EncryptionKey, serverHandshakeBytes)
+	block, err := app.getCipherBlock()
 	if err != nil {
 		return
 	}
 
-	clientHandshakeBytes, err := utils.EncryptAES(app.EncryptionKey, handshakeBytes)
+	handshakeBytes, err := utils.DecryptAESBlock(block, serverHandshakeBytes)
+	if err != nil {
+		return
+	}
+
+	clientHandshakeBytes, err := utils.EncryptAESBlock(block, nil, handshakeBytes)
 	if err != nil {
 		return
 	}
@@ -756,11 +823,11 @@ func (app *App) S2CDeviceSessionKeyHandler(p packet.Packet) {
 		return
 	}
 
-	app.EncryptionKey = computeKey.Bytes()
-
-	if len(app.EncryptionKey) > 32 {
-		app.EncryptionKey = app.EncryptionKey[:32]
+	key := computeKey.Bytes()
+	if len(key) > 32 {
+		key = key[:32]
 	}
+	app.setEncryptionKey(key)
 
 	s := packet.Packet{}
 	s.New(opcode.C2SDeviceSessionOK)
@@ -848,32 +915,50 @@ func (app *App) Write(p packet.Packet) {
 	app.WriteMutex.Lock()
 	defer app.WriteMutex.Unlock()
 
-	packetBytes := p.GetBytes()
+	conn := app.Conn
+	if conn == nil {
+		return
+	}
 
-	cog.PrintPacket(cog.DEBUG, 1, p.OpCode, packetBytes)
+	n := len(p.Data)
+	plainLen := 4 + n
+	if cap(app.plainBuf) < plainLen {
+		app.plainBuf = make([]byte, plainLen)
+	} else {
+		app.plainBuf = app.plainBuf[:plainLen]
+	}
+	binary.BigEndian.PutUint16(app.plainBuf[0:2], uint16(n))
+	binary.BigEndian.PutUint16(app.plainBuf[2:4], uint16(p.OpCode))
+	copy(app.plainBuf[4:], p.Data)
+
+	cog.PrintPacket(cog.DEBUG, 1, p.OpCode, app.plainBuf)
 
 	if app.IsEncrypted {
-
-		encryptedPacketBytes, err := utils.EncryptAES(app.EncryptionKey, packetBytes)
+		block, err := app.getCipherBlock()
 		if err != nil {
 			return
 		}
 
-		var size = len(encryptedPacketBytes)
-
-		var ret []byte
-		ret = append(ret, (byte)((size>>8)&0xFF))
-		ret = append(ret, (byte)(size&0xFF))
-		ret = append(ret, (byte)((0>>8)&0xFF))
-		ret = append(ret, (byte)(0&0xFF))
-
-		for i := 0; i < len(encryptedPacketBytes); i++ {
-			ret = append(ret, encryptedPacketBytes[i])
+		encLen := aes.BlockSize + plainLen
+		totalLen := 4 + encLen
+		if cap(app.writeBuf) < totalLen {
+			app.writeBuf = make([]byte, 4, totalLen)
+		} else {
+			app.writeBuf = app.writeBuf[:4]
 		}
+		binary.BigEndian.PutUint16(app.writeBuf[0:2], uint16(encLen))
+		app.writeBuf[2] = 0
+		app.writeBuf[3] = 0
 
-		app.Conn.Write(ret)
+		encrypted, err := utils.EncryptAESBlock(block, app.writeBuf, app.plainBuf)
+		if err != nil {
+			return
+		}
+		app.writeBuf = encrypted
+
+		_, _ = conn.Write(app.writeBuf)
 	} else {
-		app.Conn.Write(packetBytes)
+		_, _ = conn.Write(app.plainBuf)
 	}
 }
 
