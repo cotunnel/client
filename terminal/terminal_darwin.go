@@ -4,6 +4,7 @@ import (
 	"client/pty"
 	cmap "github.com/orcaman/concurrent-map"
 	"github.com/pkg/errors"
+	"io"
 	"os/exec"
 	"unicode/utf8"
 )
@@ -30,6 +31,18 @@ func (t *Terminal) Attach(listenerId string) (*Listener, error) {
 
 func (t *Terminal) Close() {
 
+}
+
+func (t *Terminal) IsAlive() bool {
+	return false
+}
+
+func (t *Terminal) DetachAll() {
+
+}
+
+func (l *Listener) Read(buff []byte) (int, error) {
+	return 0, io.EOF
 }
 
 func (l *Listener) Write(buff []byte) {

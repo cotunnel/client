@@ -164,6 +164,14 @@ func (app *App) Run() error {
 				}
 			}
 
+			// Detach active terminal listeners on disconnect so output readers
+			// stop writing to the closed socket while underlying sessions stay alive.
+			for _, key := range app.Terminals.Keys() {
+				if val, found := app.Terminals.Get(key); found {
+					val.(*terminal.Terminal).DetachAll()
+				}
+			}
+
 			if !app.SafeReconnect {
 				cog.Print(cog.INFO, "The server was disconnected. The client will try to reconnect after 10 seconds.")
 				time.Sleep(10 * time.Second)
@@ -430,9 +438,12 @@ func (app *App) S2CDeviceAttachTerminalHandler(p packet.Packet) {
 	go func() {
 		buff := make([]byte, 4096-utf8.UTFMax, 4096)
 		for {
-			n, err := listener.Pty.Master.Read(buff)
+			n, err := listener.Read(buff)
 			if err != nil {
 				break
+			}
+			if n == 0 {
+				continue
 			}
 
 			for n < cap(buff)-1 {
@@ -440,7 +451,9 @@ func (app *App) S2CDeviceAttachTerminalHandler(p packet.Packet) {
 				if r != utf8.RuneError {
 					break
 				}
-				listener.Pty.Master.Read(buff[n : n+1])
+				if _, err := listener.Read(buff[n : n+1]); err != nil {
+					break
+				}
 				n++
 			}
 
@@ -594,13 +607,44 @@ func (app *App) S2CDeviceLoginHandler(p packet.Packet) {
 	}
 
 	terminalUIds := utils.GetTerminals(TerminalTagName, TerminalUIdSize)
+	activeIDs := make([]string, 0, len(terminalUIds)+app.Terminals.Count())
+	seen := make(map[string]struct{}, len(terminalUIds)+app.Terminals.Count())
+
+	for _, terminalUId := range terminalUIds {
+		if existing, found := app.Terminals.Get(terminalUId); found {
+			existing.(*terminal.Terminal).DetachAll()
+		} else {
+			app.Terminals.Set(terminalUId, &terminal.Terminal{TagName: TerminalTagName, Id: terminalUId, Listeners: cmap.New()})
+		}
+		if _, ok := seen[terminalUId]; !ok {
+			seen[terminalUId] = struct{}{}
+			activeIDs = append(activeIDs, terminalUId)
+		}
+	}
+
+	for _, terminalUId := range app.Terminals.Keys() {
+		if _, ok := seen[terminalUId]; ok {
+			continue
+		}
+		val, found := app.Terminals.Get(terminalUId)
+		if !found {
+			continue
+		}
+		term := val.(*terminal.Terminal)
+		if term.IsAlive() {
+			term.DetachAll()
+			seen[terminalUId] = struct{}{}
+			activeIDs = append(activeIDs, terminalUId)
+		} else {
+			app.Terminals.Remove(terminalUId)
+		}
+	}
 
 	r := packet.Packet{}
 	r.New(opcode.C2SDeviceTerminals)
-	r.WriteInteger(len(terminalUIds))
+	r.WriteInteger(len(activeIDs))
 
-	for _, terminalUId := range terminalUIds {
-		app.Terminals.Set(terminalUId, &terminal.Terminal{TagName: TerminalTagName, Id: terminalUId, Listeners: cmap.New()})
+	for _, terminalUId := range activeIDs {
 		r.WriteString(terminalUId)
 	}
 
