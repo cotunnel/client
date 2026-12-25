@@ -108,24 +108,41 @@ type Listener struct {
 	closeOnce sync.Once
 }
 
-func resolveHomeDir() (string, string) {
+func resolveHomeDir() string {
+	var home string
 	if currentUser, err := user.Current(); err == nil {
-		return currentUser.Username, currentUser.HomeDir
+		home = currentUser.HomeDir
 	}
-	home, _ := os.UserHomeDir()
-	return "", home
+	if home == "" {
+		home, _ = os.UserHomeDir()
+	}
+	if home != "" {
+		if fi, err := os.Stat(home); err == nil && fi.IsDir() {
+			return home
+		}
+	}
+	return ""
 }
 
 func Create(terminalTagName string, terminalId string) (*Terminal, *exec.Cmd, error) {
-	username, homeDir := resolveHomeDir()
-	cmd := exec.Command(utils.GetDefaultShell(username))
-	if homeDir != "" {
-		cmd.Dir = homeDir
-	}
+	homeDir := resolveHomeDir()
 
-	ptyIo, err := pty.NewPTY(cmd)
-	if err != nil {
-		return nil, nil, err
+	var (
+		ptyIo   *pty.PTY
+		lastErr error
+	)
+	for _, shellPath := range utils.GetShellCandidates() {
+		cmd := exec.Command(shellPath)
+		if homeDir != "" {
+			cmd.Dir = homeDir
+		}
+		ptyIo, lastErr = pty.NewPTY(cmd)
+		if lastErr == nil {
+			break
+		}
+	}
+	if ptyIo == nil {
+		return nil, nil, lastErr
 	}
 
 	t := &Terminal{
@@ -181,7 +198,12 @@ func (t *Terminal) readLoop() {
 		}
 	}
 
-	t.closeAllListeners(true)
+	ptyIo, _ := t.closeAllListeners(true)
+	// Release Win32 process/job/pipe handles and terminate any background
+	// children immediately on natural shell exit (not just on explicit Delete).
+	if ptyIo != nil {
+		_ = ptyIo.Close()
+	}
 }
 
 func (t *Terminal) broadcast(chunk []byte) {
@@ -199,6 +221,10 @@ func (t *Terminal) Attach(listenerId string) (*Listener, error) {
 
 	if t.closed || t.pty == nil {
 		return nil, errors.New("terminal is closed")
+	}
+
+	if old, exists := t.subs[listenerId]; exists {
+		old.signalClosed()
 	}
 
 	l := &Listener{
@@ -325,21 +351,25 @@ func (l *Listener) Close() {
 	}
 	if l.terminal != nil {
 		l.terminal.mu.Lock()
-		delete(l.terminal.subs, l.Id)
+		if cur, ok := l.terminal.subs[l.Id]; ok && cur == l {
+			delete(l.terminal.subs, l.Id)
+		}
 		l.terminal.mu.Unlock()
 	}
 	l.signalClosed()
 }
 
+// FilterInvalidUTF8 strips invalid UTF-8 byte sequences in-place while preserving
+// all valid Unicode runes (including emojis and Nerd Font / Powerline glyphs).
 func FilterInvalidUTF8(buf []byte) []byte {
 	i := 0
 	j := 0
-	for {
+	for i < len(buf) {
 		r, l := utf8.DecodeRune(buf[i:])
 		if l == 0 {
 			break
 		}
-		if r < 0xD800 {
+		if !(r == utf8.RuneError && l == 1) {
 			if i != j {
 				copy(buf[j:], buf[i:i+l])
 			}

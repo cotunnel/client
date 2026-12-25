@@ -12,6 +12,27 @@ import (
 	"github.com/cotunnel/packet"
 )
 
+func TestHasIncompleteTrailingUTF8(t *testing.T) {
+	cases := []struct {
+		in   []byte
+		want bool
+	}{
+		{[]byte("hello"), false},
+		{[]byte{0xFF}, false},
+		{[]byte{0x80}, false},
+		{[]byte{0xC4}, true},                 // split Turkish 'ğ'
+		{[]byte{0xC4, 0x9F}, false},          // complete 'ğ'
+		{[]byte{0xF0, 0x9F, 0x9A}, true},     // split '🚀'
+		{[]byte{0xF0, 0x9F, 0x9A, 0x80}, false},
+		{[]byte{0xF0, 0x9F, 0x9A, 0x80, 0x80}, false},
+	}
+	for _, tc := range cases {
+		if got := hasIncompleteTrailingUTF8(tc.in); got != tc.want {
+			t.Errorf("hasIncompleteTrailingUTF8(%x) = %v, want %v", tc.in, got, tc.want)
+		}
+	}
+}
+
 func TestWindowsTerminalPacketLifecycle(t *testing.T) {
 	serverConn, clientConn := net.Pipe()
 	defer serverConn.Close()
@@ -78,7 +99,7 @@ func TestWindowsTerminalPacketLifecycle(t *testing.T) {
 	}
 	defer a.DeleteTerminal(termID)
 
-	// 2. Attach + Resize + Write -> Read
+	// 2. Attach + Resize + Write computed output -> Read
 	p = packet.Packet{}
 	p.New(opcode.S2CDeviceAttachTerminal)
 	p.WriteString(termID)
@@ -98,12 +119,12 @@ func TestWindowsTerminalPacketLifecycle(t *testing.T) {
 	p.New(opcode.S2CDeviceWriteTerminal)
 	p.WriteString(termID)
 	p.WriteString("L1")
-	p.WriteBytes([]byte("echo COTUNNEL_APP_E2E_OK\r"))
+	p.WriteBytes([]byte("Write-Output ('E2E_' + (20+22))\r"))
 	a.S2CDeviceWriteTerminalHandler(p)
 
 	var out strings.Builder
 	deadline := time.After(15 * time.Second)
-	for !strings.Contains(out.String(), "COTUNNEL_APP_E2E_OK") {
+	for !strings.Contains(out.String(), "E2E_42") {
 		select {
 		case rp, ok := <-pktCh:
 			if !ok {

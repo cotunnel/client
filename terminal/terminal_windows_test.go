@@ -44,8 +44,8 @@ func waitFor(t *testing.T, ch <-chan string, needle string) {
 	}
 }
 
-func TestReplayRingUTF8(t *testing.T) {
-	input := []byte("abcğüşiöçXYZ")
+func TestReplayRingAndFilterUTF8(t *testing.T) {
+	input := []byte("abcğüşiöç🚀\uE0B0XYZ")
 	for capSize := 1; capSize <= len(input)+2; capSize++ {
 		r := newReplayRing(capSize)
 		for i := 0; i < len(input); i += 3 {
@@ -59,6 +59,12 @@ func TestReplayRingUTF8(t *testing.T) {
 		if len(got) > capSize || !utf8.Valid(got) {
 			t.Fatalf("cap=%d: invalid replay (len=%d, valid=%v)", capSize, len(got), utf8.Valid(got))
 		}
+	}
+
+	raw := append([]byte("ok 🚀 \uE0B0 ğüş"), 0xFF, 0xFE, '!')
+	filtered := string(FilterInvalidUTF8(raw))
+	if filtered != "ok 🚀 \uE0B0 ğüş!" {
+		t.Fatalf("FilterInvalidUTF8 = %q, want %q", filtered, "ok 🚀 \uE0B0 ğüş!")
 	}
 }
 
@@ -77,8 +83,9 @@ func TestWindowsTerminalMultiListenerReplayAndExit(t *testing.T) {
 		t.Fatalf("Attach L1 failed: %v", err)
 	}
 	l1Ch, l1Done := startReader(l1)
-	l1.Write([]byte("echo COTUNNEL_REPLAY_ğüş\r"))
-	waitFor(t, l1Ch, "COTUNNEL_REPLAY_ğüş")
+	// Use computed output (40+2 -> 42) so the assertion cannot pass on input echo.
+	l1.Write([]byte("Write-Output ('REPLAY_' + (40+2) + '_ğüş')\r"))
+	waitFor(t, l1Ch, "REPLAY_42_ğüş")
 
 	// Detach L1; shell must stay alive.
 	l1.Close()
@@ -89,7 +96,7 @@ func TestWindowsTerminalMultiListenerReplayAndExit(t *testing.T) {
 		t.Fatal("terminal should stay alive after detaching last listener")
 	}
 
-	// Re-attach L2 (with 1-byte read for UTF-8 boundary slicing) + concurrent L3 fan-out.
+	// Re-attach L2 (with 1-byte read for pending slicing) + concurrent L3 fan-out.
 	l2, err := term.Attach("L2")
 	if err != nil {
 		t.Fatalf("Attach L2 failed: %v", err)
@@ -98,7 +105,7 @@ func TestWindowsTerminalMultiListenerReplayAndExit(t *testing.T) {
 		t.Fatalf("1-byte Read failed: n=%d err=%v", n, err)
 	}
 	l2Ch, l2Done := startReader(l2)
-	waitFor(t, l2Ch, "COTUNNEL_REPLAY_ğüş")
+	waitFor(t, l2Ch, "REPLAY_42_ğüş")
 
 	l3, err := term.Attach("L3")
 	if err != nil {
@@ -106,11 +113,11 @@ func TestWindowsTerminalMultiListenerReplayAndExit(t *testing.T) {
 	}
 	l3Ch, l3Done := startReader(l3)
 
-	l2.Write([]byte("echo COTUNNEL_FANOUT_OK\r"))
-	waitFor(t, l2Ch, "COTUNNEL_FANOUT_OK")
-	waitFor(t, l3Ch, "COTUNNEL_FANOUT_OK")
+	l2.Write([]byte("Write-Output ('FANOUT_' + (20+22))\r"))
+	waitFor(t, l2Ch, "FANOUT_42")
+	waitFor(t, l3Ch, "FANOUT_42")
 
-	// Natural shell exit must deliver EOF to all listeners and mark terminal dead.
+	// Natural shell exit must deliver EOF to all listeners, release PTY, and mark dead.
 	l2.Write([]byte("exit\r"))
 	for name, done := range map[string]<-chan error{"L2": l2Done, "L3": l3Done} {
 		select {

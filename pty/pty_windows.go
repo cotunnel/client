@@ -6,6 +6,8 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"syscall"
@@ -18,6 +20,7 @@ import (
 const (
 	defaultRows = 30
 	defaultCols = 120
+	maxCoord    = 32767 // Win32 COORD fields are signed SHORT (int16)
 
 	procThreadAttributePseudoConsole = 0x00020016
 	extendedStartupInfoPresent       = 0x00080000
@@ -37,6 +40,7 @@ var (
 	procUpdateProcThreadAttribute         = kernel32.NewProc("UpdateProcThreadAttribute")
 	procDeleteProcThreadAttributeList     = kernel32.NewProc("DeleteProcThreadAttributeList")
 	procCreateProcessW                    = kernel32.NewProc("CreateProcessW")
+	procSetInformationJobObject           = kernel32.NewProc("SetInformationJobObject")
 	procGetProcessHeap                    = kernel32.NewProc("GetProcessHeap")
 	procHeapAlloc                         = kernel32.NewProc("HeapAlloc")
 	procHeapFree                          = kernel32.NewProc("HeapFree")
@@ -60,16 +64,11 @@ type PTY struct {
 	hpcClosed bool
 
 	process  windows.Handle
-	thread   windows.Handle
 	job      windows.Handle
 	waitDone chan struct{}
 
 	writeMu   sync.Mutex
 	closeOnce sync.Once
-}
-
-type WinSize struct {
-	row, col, x, y uint16
 }
 
 func conptySupported() bool {
@@ -85,26 +84,30 @@ func packCoord(rows, cols uint16) uintptr {
 	return uintptr(uint32(rows)<<16 | uint32(cols))
 }
 
-func buildCommandLine(cmd *exec.Cmd) (string, error) {
+func resolveAppAndCommandLine(cmd *exec.Cmd) (string, string, error) {
 	if cmd == nil {
-		return "", errors.New("cmd is nil")
+		return "", "", errors.New("cmd is nil")
 	}
+	if cmd.Path == "" {
+		return "", "", errors.New("command path is empty")
+	}
+	if !filepath.IsAbs(cmd.Path) {
+		return "", "", fmt.Errorf("command path must be absolute: %q", cmd.Path)
+	}
+
 	args := cmd.Args
 	if len(args) == 0 {
-		if cmd.Path == "" {
-			return "", errors.New("command path is empty")
-		}
 		args = []string{cmd.Path}
 	}
 
 	escaped := make([]string, len(args))
 	for i, a := range args {
-		if i == 0 && cmd.Path != "" {
+		if i == 0 {
 			a = cmd.Path
 		}
 		escaped[i] = syscall.EscapeArg(a)
 	}
-	return strings.Join(escaped, " "), nil
+	return cmd.Path, strings.Join(escaped, " "), nil
 }
 
 func createKillOnCloseJob() (windows.Handle, error) {
@@ -115,15 +118,19 @@ func createKillOnCloseJob() (windows.Handle, error) {
 
 	var info windows.JOBOBJECT_EXTENDED_LIMIT_INFORMATION
 	info.BasicLimitInformation.LimitFlags = windows.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
-	_, err = windows.SetInformationJobObject(
-		job,
+	// Call via LazyProc.Call (which carries //go:uintptrescapes) rather than
+	// windows.SetInformationJobObject so &info cannot be invalidated by stack
+	// movement in older x/sys wrappers.
+	r1, _, callErr := procSetInformationJobObject.Call(
+		uintptr(job),
 		windows.JobObjectExtendedLimitInformation,
 		uintptr(unsafe.Pointer(&info)),
-		uint32(unsafe.Sizeof(info)),
+		unsafe.Sizeof(info),
 	)
-	if err != nil {
+	runtime.KeepAlive(&info)
+	if r1 == 0 {
 		_ = windows.CloseHandle(job)
-		return 0, err
+		return 0, callErr
 	}
 	return job, nil
 }
@@ -177,7 +184,11 @@ func NewPTY(cmd *exec.Cmd) (*PTY, error) {
 		return nil, errors.New("Windows ConPTY is not supported on this OS version (requires Windows 10 1809+)")
 	}
 
-	cmdLineStr, err := buildCommandLine(cmd)
+	appPath, cmdLineStr, err := resolveAppAndCommandLine(cmd)
+	if err != nil {
+		return nil, err
+	}
+	appPathPtr, err := windows.UTF16PtrFromString(appPath)
 	if err != nil {
 		return nil, err
 	}
@@ -243,30 +254,32 @@ func NewPTY(cmd *exec.Cmd) (*PTY, error) {
 	siEx.AttributeList = attrList
 
 	var pi windows.ProcessInformation
+	// Start suspended so the process is placed inside the kill-on-close Job
+	// Object before it can spawn any grandchildren, and pass explicit
+	// lpApplicationName to avoid CWD binary hijacking.
 	r1, _, createErr := procCreateProcessW.Call(
-		0,
+		uintptr(unsafe.Pointer(appPathPtr)),
 		uintptr(unsafe.Pointer(&cmdLineUTF16[0])),
 		0,
 		0,
 		0, // bInheritHandles = FALSE
-		extendedStartupInfoPresent,
+		extendedStartupInfoPresent|windows.CREATE_SUSPENDED,
 		0,
 		uintptr(unsafe.Pointer(dirPtr)),
 		uintptr(unsafe.Pointer(&siEx)),
 		uintptr(unsafe.Pointer(&pi)),
 	)
+	runtime.KeepAlive(appPathPtr)
+	runtime.KeepAlive(cmdLineUTF16)
+	runtime.KeepAlive(dirPtr)
+	runtime.KeepAlive(&siEx)
+	runtime.KeepAlive(&pi)
 	if r1 == 0 {
 		return nil, fmt.Errorf("CreateProcessW failed: %w", createErr)
 	}
 
-	// Close PTY-owned pipe ends in the parent now that ConPTY and the child are
-	// attached, so closing hPC delivers EOF to outFile.
-	_ = windows.CloseHandle(ptyInRead)
-	_ = windows.CloseHandle(ptyOutWrite)
-	succeeded = true
-
-	// Attach the shell to a kill-on-close Job Object so tearing down the
-	// terminal (or exiting cotunnel.exe) terminates the entire process tree.
+	// Attach the suspended shell to a kill-on-close Job Object before resuming
+	// so tearing down the terminal terminates the entire process tree.
 	var job windows.Handle
 	if j, jerr := createKillOnCloseJob(); jerr == nil {
 		if aerr := windows.AssignProcessToJobObject(j, pi.Process); aerr == nil {
@@ -275,6 +288,23 @@ func NewPTY(cmd *exec.Cmd) (*PTY, error) {
 			_ = windows.CloseHandle(j)
 		}
 	}
+
+	if _, rerr := windows.ResumeThread(pi.Thread); rerr != nil {
+		_ = windows.TerminateProcess(pi.Process, 0)
+		if job != 0 {
+			_ = windows.CloseHandle(job)
+		}
+		_ = windows.CloseHandle(pi.Thread)
+		_ = windows.CloseHandle(pi.Process)
+		return nil, fmt.Errorf("ResumeThread failed: %w", rerr)
+	}
+	_ = windows.CloseHandle(pi.Thread)
+
+	// Close PTY-owned pipe ends in the parent now that ConPTY and the child are
+	// attached, so closing hPC delivers EOF to outFile.
+	_ = windows.CloseHandle(ptyInRead)
+	_ = windows.CloseHandle(ptyOutWrite)
+	succeeded = true
 
 	inFile := os.NewFile(uintptr(ptyInWrite), "conpty-in")
 	outFile := os.NewFile(uintptr(ptyOutRead), "conpty-out")
@@ -285,7 +315,6 @@ func NewPTY(cmd *exec.Cmd) (*PTY, error) {
 		outFile:  outFile,
 		hPC:      hPC,
 		process:  pi.Process,
-		thread:   pi.Thread,
 		job:      job,
 		waitDone: make(chan struct{}),
 	}
@@ -333,7 +362,7 @@ func (p *PTY) Ioctl(a2, a3 uintptr) error {
 }
 
 func (p *PTY) SetSize(rows, cols uint16) {
-	if p == nil || rows == 0 || cols == 0 {
+	if p == nil || rows == 0 || cols == 0 || rows > maxCoord || cols > maxCoord {
 		return
 	}
 	p.hpcMu.Lock()
@@ -349,6 +378,15 @@ func (p *PTY) Close() error {
 		return nil
 	}
 	p.closeOnce.Do(func() {
+		// Close parent pipe ends first so ClosePseudoConsole cannot deadlock
+		// waiting for conhost.exe to flush into a full, undrained 4 KB pipe.
+		if p.inFile != nil {
+			_ = p.inFile.Close()
+		}
+		if p.outFile != nil {
+			_ = p.outFile.Close()
+		}
+
 		p.closePseudoConsole()
 
 		waitExited := false
@@ -378,21 +416,11 @@ func (p *PTY) Close() error {
 			_ = windows.CloseHandle(p.job)
 			p.job = 0
 		}
-		if p.thread != 0 {
-			_ = windows.CloseHandle(p.thread)
-			p.thread = 0
-		}
 		// Only close p.process once WaitForSingleObject in the watcher goroutine
 		// has returned, avoiding closing a handle while another goroutine waits on it.
 		if waitExited && p.process != 0 {
 			_ = windows.CloseHandle(p.process)
 			p.process = 0
-		}
-		if p.inFile != nil {
-			_ = p.inFile.Close()
-		}
-		if p.outFile != nil {
-			_ = p.outFile.Close()
 		}
 	})
 	return nil
