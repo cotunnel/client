@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/ioutil"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -319,26 +320,33 @@ func NewPTY(cmd *exec.Cmd) (*PTY, error) {
 		waitDone: make(chan struct{}),
 	}
 
-	// When the child shell exits on its own (e.g. user typed "exit"), close the
-	// pseudo console so blocked reads on outFile drain and return EOF cleanly.
+	// When the child shell exits on its own (e.g. user typed "exit"), signal
+	// waitDone first so explicit Close() never waits on ClosePseudoConsole
+	// before tearing down p.job, then close the pseudo console so outFile drains
+	// and returns EOF cleanly.
 	go func() {
 		_, _ = windows.WaitForSingleObject(p.process, windows.INFINITE)
-		p.closePseudoConsole()
 		close(p.waitDone)
+		p.closePseudoConsole()
 	}()
 
 	return p, nil
 }
 
 func (p *PTY) closePseudoConsole() {
+	// Claim hPC and unlock before invoking Win32 ClosePseudoConsole so SetSize
+	// and concurrent Close calls cannot stall on p.hpcMu on pre-24H2 Windows.
 	p.hpcMu.Lock()
-	defer p.hpcMu.Unlock()
 	if p.hpcClosed || p.hPC == 0 {
+		p.hpcMu.Unlock()
 		return
 	}
-	p.hpcClosed = true
-	_, _, _ = procClosePseudoConsole.Call(uintptr(p.hPC))
+	hPC := p.hPC
 	p.hPC = 0
+	p.hpcClosed = true
+	p.hpcMu.Unlock()
+
+	_, _, _ = procClosePseudoConsole.Call(uintptr(hPC))
 }
 
 func (p *PTY) Read(buf []byte) (int, error) {
@@ -378,17 +386,29 @@ func (p *PTY) Close() error {
 		return nil
 	}
 	p.closeOnce.Do(func() {
-		// Close parent pipe ends first so ClosePseudoConsole cannot deadlock
-		// waiting for conhost.exe to flush into a full, undrained 4 KB pipe.
-		if p.inFile != nil {
-			_ = p.inFile.Close()
-		}
+		// 1. Drain outFile concurrently while ClosePseudoConsole runs so an
+		//    undrained 4 KB pipe cannot deadlock conhost.exe, without calling
+		//    outFile.Close() concurrently with an active synchronous Read.
+		drainDone := make(chan struct{})
 		if p.outFile != nil {
-			_ = p.outFile.Close()
+			go func() {
+				defer close(drainDone)
+				_, _ = io.Copy(ioutil.Discard, p.outFile)
+			}()
+		} else {
+			close(drainDone)
 		}
 
-		p.closePseudoConsole()
+		// 2. Run ClosePseudoConsole asynchronously so pre-24H2 Windows builds
+		//    cannot block before the grace timeout tears down p.job.
+		hpcDone := make(chan struct{})
+		go func() {
+			defer close(hpcDone)
+			p.closePseudoConsole()
+		}()
 
+		// 3. Give the shell a brief window to exit on CTRL_CLOSE_EVENT, then
+		//    force-kill the Job Object tree and process.
 		waitExited := false
 		graceTimer := time.NewTimer(gracefulShutdownTimeout)
 		select {
@@ -416,11 +436,34 @@ func (p *PTY) Close() error {
 			_ = windows.CloseHandle(p.job)
 			p.job = 0
 		}
+
+		// 4. Wait for ClosePseudoConsole and outFile drain to observe EOF from
+		//    conhost.exe before closing the parent pipe handles.
+		hpcTimer := time.NewTimer(forceShutdownTimeout)
+		select {
+		case <-hpcDone:
+		case <-hpcTimer.C:
+		}
+		hpcTimer.Stop()
+
+		drainTimer := time.NewTimer(forceShutdownTimeout)
+		select {
+		case <-drainDone:
+		case <-drainTimer.C:
+		}
+		drainTimer.Stop()
+
 		// Only close p.process once WaitForSingleObject in the watcher goroutine
 		// has returned, avoiding closing a handle while another goroutine waits on it.
 		if waitExited && p.process != 0 {
 			_ = windows.CloseHandle(p.process)
 			p.process = 0
+		}
+		if p.inFile != nil {
+			_ = p.inFile.Close()
+		}
+		if p.outFile != nil {
+			_ = p.outFile.Close()
 		}
 	})
 	return nil
