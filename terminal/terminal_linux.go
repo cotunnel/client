@@ -76,6 +76,26 @@ func (t *Terminal) Close() {
 	exec.Command("screen", []string{"-X", "-S", t.TagName + t.Id, "kill"}...).Run()
 }
 
+func (t *Terminal) IsAlive() bool {
+	// On Linux, utils.GetTerminals (screen -list) is the source of truth for
+	// live sessions; any cached entry not listed there has already exited.
+	return false
+}
+
+func (t *Terminal) DetachAll() {
+	keys := t.Listeners.Keys()
+	for _, key := range keys {
+		if value, found := t.Listeners.Get(key); found {
+			t.Listeners.Remove(key)
+			value.(*Listener).Close()
+		}
+	}
+}
+
+func (l *Listener) Read(buff []byte) (int, error) {
+	return l.Pty.Master.Read(buff)
+}
+
 func (l *Listener) Write(buff []byte) {
 	l.Pty.Master.Write(buff)
 }

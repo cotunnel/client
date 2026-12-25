@@ -79,8 +79,10 @@ func (app *App) Run() error {
 				cog.Print(cog.INFO, "Connected to the server.")
 			}
 
+			app.WriteMutex.Lock()
 			app.Conn = conn
 			app.SafeReconnect = false
+			app.WriteMutex.Unlock()
 
 			var cache = make([]byte, 0)
 
@@ -164,16 +166,27 @@ func (app *App) Run() error {
 				}
 			}
 
+			// Detach active terminal listeners on disconnect so output readers
+			// stop writing to the closed socket while underlying sessions stay alive.
+			for _, key := range app.Terminals.Keys() {
+				if val, found := app.Terminals.Get(key); found {
+					val.(*terminal.Terminal).DetachAll()
+				}
+			}
+
 			if !app.SafeReconnect {
 				cog.Print(cog.INFO, "The server was disconnected. The client will try to reconnect after 10 seconds.")
 				time.Sleep(10 * time.Second)
 			}
 
 			// reset variables
+			app.WriteMutex.Lock()
+			app.Conn = nil
 			app.IsEncrypted = false
 			app.DHGroup = nil
 			app.DHPrivateKey = nil
 			app.EncryptionKey = make([]byte, 0)
+			app.WriteMutex.Unlock()
 		}
 	}()
 
@@ -359,6 +372,10 @@ func (app *App) S2CDeviceResizeTerminalHandler(p packet.Packet) {
 		return
 	}
 
+	if rows <= 0 || cols <= 0 || rows > 32767 || cols > 32767 {
+		return
+	}
+
 	listener.(*terminal.Listener).Pty.SetSize(uint16(rows), uint16(cols))
 }
 
@@ -390,6 +407,29 @@ func (app *App) S2CDeviceWriteTerminalHandler(p packet.Packet) {
 	}
 
 	listener.(*terminal.Listener).Write(buff)
+}
+
+// hasIncompleteTrailingUTF8 reports whether b ends with a valid but incomplete
+// multi-byte UTF-8 sequence (preventing single-byte blocking reads on invalid bytes).
+func hasIncompleteTrailingUTF8(b []byte) bool {
+	if len(b) == 0 || b[len(b)-1] < utf8.RuneSelf {
+		return false
+	}
+	start := len(b) - 1
+	for start > 0 && len(b)-start < utf8.UTFMax && (b[start]&0xC0) == 0x80 {
+		start--
+	}
+	lead := b[start]
+	if lead < 0xC2 || lead > 0xF4 {
+		return false
+	}
+	tail := b[start:]
+	for i := 1; i < len(tail); i++ {
+		if (tail[i] & 0xC0) != 0x80 {
+			return false
+		}
+	}
+	return !utf8.FullRune(tail)
 }
 
 func (app *App) S2CDeviceAttachTerminalHandler(p packet.Packet) {
@@ -428,20 +468,28 @@ func (app *App) S2CDeviceAttachTerminalHandler(p packet.Packet) {
 	app.Write(r)
 
 	go func() {
+		defer func() {
+			if cur, ok := thisTerminal.Listeners.Get(listener.Id); ok && cur == listener {
+				thisTerminal.Listeners.Remove(listener.Id)
+			}
+		}()
+
 		buff := make([]byte, 4096-utf8.UTFMax, 4096)
 		for {
-			n, err := listener.Pty.Master.Read(buff)
+			n, err := listener.Read(buff)
 			if err != nil {
 				break
 			}
+			if n == 0 {
+				continue
+			}
 
-			for n < cap(buff)-1 {
-				r, _ := utf8.DecodeLastRune(buff[:n])
-				if r != utf8.RuneError {
+			for extra := 0; extra < utf8.UTFMax-1 && n < cap(buff) && hasIncompleteTrailingUTF8(buff[:n]); extra++ {
+				nr, rerr := listener.Read(buff[n : n+1])
+				n += nr
+				if rerr != nil {
 					break
 				}
-				listener.Pty.Master.Read(buff[n : n+1])
-				n++
 			}
 
 			r := packet.Packet{}
@@ -524,6 +572,18 @@ func (app *App) S2CDeviceCreateTerminalHandler(p packet.Packet) {
 
 	newTerminal, cmd, err := terminal.Create(TerminalTagName, terminalId)
 	if err != nil {
+		cog.Print(cog.ERROR, err.Error())
+		return
+	}
+
+	app.Terminals.Set(newTerminal.Id, newTerminal)
+
+	if cmd == nil {
+		resp := packet.Packet{}
+		resp.New(opcode.C2SDeviceCreateTerminal)
+		resp.WriteString(newTerminal.Id)
+		resp.WriteString(createdBy)
+		app.Write(resp)
 		return
 	}
 
@@ -532,14 +592,12 @@ func (app *App) S2CDeviceCreateTerminalHandler(p packet.Packet) {
 
 		utils.CmdExit(cmd)
 
-		p := packet.Packet{}
-		p.New(opcode.C2SDeviceCreateTerminal)
-		p.WriteString(newTerminal.Id)
-		p.WriteString(createdBy)
-		app.Write(p)
+		resp := packet.Packet{}
+		resp.New(opcode.C2SDeviceCreateTerminal)
+		resp.WriteString(newTerminal.Id)
+		resp.WriteString(createdBy)
+		app.Write(resp)
 	}()
-
-	app.Terminals.Set(newTerminal.Id, newTerminal)
 }
 
 func (app *App) S2CDevicePingHandler() {
@@ -594,13 +652,45 @@ func (app *App) S2CDeviceLoginHandler(p packet.Packet) {
 	}
 
 	terminalUIds := utils.GetTerminals(TerminalTagName, TerminalUIdSize)
+	activeIDs := make([]string, 0, len(terminalUIds)+app.Terminals.Count())
+	seen := make(map[string]struct{}, len(terminalUIds)+app.Terminals.Count())
+
+	for _, terminalUId := range terminalUIds {
+		if existing, found := app.Terminals.Get(terminalUId); found {
+			existing.(*terminal.Terminal).DetachAll()
+		} else {
+			app.Terminals.Set(terminalUId, &terminal.Terminal{TagName: TerminalTagName, Id: terminalUId, Listeners: cmap.New()})
+		}
+		if _, ok := seen[terminalUId]; !ok {
+			seen[terminalUId] = struct{}{}
+			activeIDs = append(activeIDs, terminalUId)
+		}
+	}
+
+	for _, terminalUId := range app.Terminals.Keys() {
+		if _, ok := seen[terminalUId]; ok {
+			continue
+		}
+		val, found := app.Terminals.Get(terminalUId)
+		if !found {
+			continue
+		}
+		term := val.(*terminal.Terminal)
+		if term.IsAlive() {
+			term.DetachAll()
+			seen[terminalUId] = struct{}{}
+			activeIDs = append(activeIDs, terminalUId)
+		} else {
+			term.Close()
+			app.Terminals.Remove(terminalUId)
+		}
+	}
 
 	r := packet.Packet{}
 	r.New(opcode.C2SDeviceTerminals)
-	r.WriteInteger(len(terminalUIds))
+	r.WriteInteger(len(activeIDs))
 
-	for _, terminalUId := range terminalUIds {
-		app.Terminals.Set(terminalUId, &terminal.Terminal{TagName: TerminalTagName, Id: terminalUId, Listeners: cmap.New()})
+	for _, terminalUId := range activeIDs {
 		r.WriteString(terminalUId)
 	}
 
@@ -671,7 +761,9 @@ func (app *App) S2CDeviceRegisterHandler(p packet.Packet) {
 
 func (app *App) S2CDeviceHandshakeOKHandler() {
 
+	app.WriteMutex.Lock()
 	app.IsEncrypted = true
+	app.WriteMutex.Unlock()
 
 	if len(app.Options.Key) > 0 {
 		// Register
@@ -847,6 +939,10 @@ func (app *App) Write(p packet.Packet) {
 
 	app.WriteMutex.Lock()
 	defer app.WriteMutex.Unlock()
+
+	if app.Conn == nil {
+		return
+	}
 
 	packetBytes := p.GetBytes()
 
