@@ -2,30 +2,42 @@ package pty
 
 import (
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
+	"unsafe"
 
 	"golang.org/x/sys/windows"
 )
+
+var procPeekNamedPipe = kernel32.NewProc("PeekNamedPipe")
+
+func systemExe(t *testing.T, rel string) string {
+	t.Helper()
+	sysDir, err := windows.GetSystemDirectory()
+	if err != nil {
+		t.Fatalf("GetSystemDirectory failed: %v", err)
+	}
+	return filepath.Join(sysDir, rel)
+}
 
 func TestNewPTYResizeAndUTF8(t *testing.T) {
 	if !conptySupported() {
 		t.Skip("ConPTY not supported")
 	}
-	shell, err := exec.LookPath("powershell.exe")
-	if err != nil {
-		t.Skip("powershell.exe not found")
-	}
 
-	p, err := NewPTY(exec.Command(shell, "-NoLogo", "-NoProfile"))
+	p, err := NewPTY(exec.Command(systemExe(t, `WindowsPowerShell\v1.0\powershell.exe`), "-NoLogo", "-NoProfile"))
 	if err != nil {
 		t.Fatalf("NewPTY failed: %v", err)
 	}
 	defer p.Close()
 
+	// Out-of-range sizes must be safely ignored; valid size must take effect.
+	p.SetSize(0, 0)
+	p.SetSize(40000, 40000)
 	p.SetSize(42, 137)
 
 	outCh := make(chan string, 32)
@@ -64,7 +76,6 @@ func TestNewPTYResizeAndUTF8(t *testing.T) {
 		}
 	}
 
-	waitFor("PS ")
 	if _, err := p.Write([]byte("Write-Output \"SIZE=$($Host.UI.RawUI.WindowSize.Width)x$($Host.UI.RawUI.WindowSize.Height) UTF8=merhaba_ğüşiöç\"\r")); err != nil {
 		t.Fatalf("Write failed: %v", err)
 	}
@@ -75,15 +86,9 @@ func TestNewPTYCloseKillsGrandchildProcess(t *testing.T) {
 	if !conptySupported() {
 		t.Skip("ConPTY not supported")
 	}
-	shell, err := exec.LookPath("powershell.exe")
-	if err != nil {
-		t.Skip("powershell.exe not found")
-	}
 
-	// Launch a grandchild ping.exe and print its PID so we verify the Job Object
-	// kills the entire process tree (not just the shell).
 	script := `$p = Start-Process -PassThru -NoNewWindow ping.exe -ArgumentList '-n','30','127.0.0.1'; Write-Output ('GRANDCHILD_PID=' + $p.Id); Wait-Process -Id $p.Id`
-	p, err := NewPTY(exec.Command(shell, "-NoLogo", "-NoProfile", "-Command", script))
+	p, err := NewPTY(exec.Command(systemExe(t, `WindowsPowerShell\v1.0\powershell.exe`), "-NoLogo", "-NoProfile", "-Command", script))
 	if err != nil {
 		t.Fatalf("NewPTY failed: %v", err)
 	}
@@ -122,12 +127,22 @@ func TestNewPTYCloseKillsGrandchildProcess(t *testing.T) {
 	}
 
 	hChild, openErr := windows.OpenProcess(windows.SYNCHRONIZE, false, uint32(grandchildPID))
-	if openErr == nil {
-		defer windows.CloseHandle(hChild)
+	if openErr != nil {
+		_ = p.Close()
+		t.Fatalf("OpenProcess(%d) failed: %v", grandchildPID, openErr)
+	}
+	defer windows.CloseHandle(hChild)
+
+	// Prove the grandchild is still alive before Close().
+	if preWait, err := windows.WaitForSingleObject(hChild, 0); preWait != uint32(windows.WAIT_TIMEOUT) {
+		_ = p.Close()
+		t.Fatalf("grandchild pid %d was not running before Close (wait=%d err=%v)", grandchildPID, preWait, err)
 	}
 
 	start := time.Now()
-	_ = p.Close()
+	if err := p.Close(); err != nil {
+		t.Fatalf("Close failed: %v", err)
+	}
 	if elapsed := time.Since(start); elapsed > 5*time.Second {
 		t.Fatalf("Close took too long (%v)", elapsed)
 	}
@@ -138,11 +153,9 @@ func TestNewPTYCloseKillsGrandchildProcess(t *testing.T) {
 		t.Fatal("Read did not unblock after Close")
 	}
 
-	if openErr == nil {
-		waitRes, _ := windows.WaitForSingleObject(hChild, 3000)
-		if waitRes != windows.WAIT_OBJECT_0 {
-			t.Fatalf("grandchild ping.exe (pid %d) survived PTY.Close (wait=%d)", grandchildPID, waitRes)
-		}
+	waitRes, waitErr := windows.WaitForSingleObject(hChild, 3000)
+	if waitRes != windows.WAIT_OBJECT_0 {
+		t.Fatalf("grandchild ping.exe (pid %d) survived PTY.Close (wait=%d err=%v)", grandchildPID, waitRes, waitErr)
 	}
 }
 
@@ -150,13 +163,28 @@ func TestNewPTYCloseDoesNotDeadlockWithFullPipe(t *testing.T) {
 	if !conptySupported() {
 		t.Skip("ConPTY not supported")
 	}
-	// Emit >16 KB without reading outFile to verify Close() does not deadlock
-	// inside ClosePseudoConsole on a full 4 KB pipe.
-	p, err := NewPTY(exec.Command("cmd.exe", "/c", "for /L %i in (1,1,400) do @echo 0123456789abcdef0123456789abcdef0123456789abcdef"))
+
+	p, err := NewPTY(exec.Command(systemExe(t, "cmd.exe"), "/c", "for /L %i in (1,1,400) do @echo 0123456789abcdef0123456789abcdef0123456789abcdef"))
 	if err != nil {
 		t.Fatalf("NewPTY failed: %v", err)
 	}
-	time.Sleep(300 * time.Millisecond)
+
+	// Deterministically wait until the 4 KB output pipe is actually full.
+	deadline := time.Now().Add(5 * time.Second)
+	filled := false
+	for time.Now().Before(deadline) {
+		var avail uint32
+		r1, _, _ := procPeekNamedPipe.Call(p.outFile.Fd(), 0, 0, 0, uintptr(unsafe.Pointer(&avail)), 0)
+		if r1 != 0 && avail >= 4096 {
+			filled = true
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if !filled {
+		_ = p.Close()
+		t.Fatal("output pipe did not fill to 4096 bytes before Close test")
+	}
 
 	done := make(chan struct{})
 	go func() {
